@@ -115,6 +115,7 @@ export const actions: Actions = {
 				versionId: version.id,
 				correctedData: extractedData,
 				imageData: source.fileData,
+				platform,
 				imageMimeType: source.upload.mimeType,
 				editorKey
 			});
@@ -137,10 +138,9 @@ export const actions: Actions = {
 			return fail(400, { type: 'error', message: 'Invalid prescription ID.' });
 		}
 
-		const bucket = platform?.env?.PRESCRIPTION_BUCKET;
 
 		try {
-			await deletePrescription(id, bucket);
+			await deletePrescription(id);
 		} catch (err) {
 			console.error('[Prescription] Delete error:', err);
 			return fail(500, {

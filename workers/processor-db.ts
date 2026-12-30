@@ -1,4 +1,6 @@
-import { neon } from '@neondatabase/serverless';
+import type { D1Database } from '@cloudflare/workers-types';
+import { createSql } from '../src/lib/server/sql';
+import { loadImage } from '../src/lib/server/image-storage';
 
 export type ProcessingJob = {
 	prescriptionId: number;
@@ -11,20 +13,13 @@ export type ProcessingSource = {
 	fileData: Uint8Array;
 };
 
-type Sql = ReturnType<typeof neon>;
-
-function database(databaseUrl: string): Sql {
-	if (!databaseUrl) throw new Error('DATABASE_URL is not configured for the processor Worker.');
-	return neon(databaseUrl);
+function database(db: D1Database) {
+	if (!db) throw new Error('D1 DB binding is not configured for the processor Worker.');
+	return createSql(() => db);
 }
 
-function decodeBase64(value: string) {
-	const binary = atob(value);
-	return Uint8Array.from(binary, (character) => character.charCodeAt(0));
-}
-
-export async function getProcessingState(databaseUrl: string, job: ProcessingJob) {
-	const sql = database(databaseUrl);
+export async function getProcessingState(db: D1Database, job: ProcessingJob) {
+	const sql = database(db);
 	const [row] = await sql`
 		SELECT prescription_versions.status, prescription_versions.updated_at
 		FROM prescription_versions
@@ -34,8 +29,8 @@ export async function getProcessingState(databaseUrl: string, job: ProcessingJob
 	return row ? { status: String(row.status), updatedAt: String(row.updated_at) } : null;
 }
 
-export async function claimProcessingJob(databaseUrl: string, job: ProcessingJob) {
-	const sql = database(databaseUrl);
+export async function claimProcessingJob(db: D1Database, job: ProcessingJob) {
+	const sql = database(db);
 	const [row] = await sql`
 		UPDATE prescription_versions
 		SET status = 'processing', processing_error = NULL,
@@ -62,8 +57,8 @@ export async function claimProcessingJob(databaseUrl: string, job: ProcessingJob
 	return false;
 }
 
-export async function markProcessingQueued(databaseUrl: string, job: ProcessingJob, reason: string) {
-	const sql = database(databaseUrl);
+export async function markProcessingQueued(db: D1Database, job: ProcessingJob, reason: string) {
+	const sql = database(db);
 	const [row] = await sql`
 		UPDATE prescription_versions
 		SET status = 'queued', processing_error = ${reason}, updated_at = NOW()
@@ -81,11 +76,11 @@ export async function markProcessingQueued(databaseUrl: string, job: ProcessingJ
 	}
 }
 
-export async function getProcessingSource(databaseUrl: string, job: ProcessingJob, bucket?: any): Promise<ProcessingSource | null> {
-	const sql = database(databaseUrl);
+export async function getProcessingSource(db: D1Database, job: ProcessingJob): Promise<ProcessingSource | null> {
+	const sql = database(db);
 	const [row] = await sql`
 		SELECT prescription_versions.model, prescription_uploads.mime_type,
-			prescription_uploads.storage_key, encode(prescription_uploads.original_data, 'base64') AS original_data
+			prescription_uploads.storage_key
 		FROM prescription_versions
 		JOIN prescription_uploads ON prescription_uploads.id = prescription_versions.prescription_id
 		WHERE prescription_versions.id = ${job.versionId}
@@ -94,19 +89,8 @@ export async function getProcessingSource(databaseUrl: string, job: ProcessingJo
 
 	if (!row) return null;
 
-	let fileData: Uint8Array;
-	if (row.storage_key) {
-		if (!bucket) {
-			throw new Error('R2 bucket binding is not configured in this environment, but the file is stored in R2.');
-		}
-		const object = await bucket.get(String(row.storage_key));
-		if (!object) throw new Error(`Object not found in storage for key: ${row.storage_key}`);
-		fileData = new Uint8Array(await object.arrayBuffer());
-	} else if (row.original_data) {
-		fileData = decodeBase64(String(row.original_data));
-	} else {
-		throw new Error('No original_data or storage_key found for the upload.');
-	}
+	if (!row.storage_key) throw new Error('No image key found for the upload.');
+	const fileData = await loadImage(db, String(row.storage_key));
 
 	return {
 		model: String(row.model),
@@ -116,7 +100,7 @@ export async function getProcessingSource(databaseUrl: string, job: ProcessingJo
 }
 
 export async function markProcessingCompleted(
-	databaseUrl: string,
+	db: D1Database,
 	job: ProcessingJob,
 	data: Record<string, unknown>,
 	usage: {
@@ -127,7 +111,7 @@ export async function markProcessingCompleted(
 		generationId?: string;
 	}
 ) {
-	const sql = database(databaseUrl);
+	const sql = database(db);
 	const [row] = await sql`
 		UPDATE prescription_versions
 		SET status = 'completed', processing_error = NULL,
@@ -162,8 +146,8 @@ export async function markProcessingCompleted(
 	}
 }
 
-export async function markProcessingFailed(databaseUrl: string, job: ProcessingJob, reason: string) {
-	const sql = database(databaseUrl);
+export async function markProcessingFailed(db: D1Database, job: ProcessingJob, reason: string) {
+	const sql = database(db);
 	const [row] = await sql`
 		UPDATE prescription_versions
 		SET status = 'failed', processing_error = ${reason}, updated_at = NOW()
@@ -181,8 +165,8 @@ export async function markProcessingFailed(databaseUrl: string, job: ProcessingJ
 	}
 }
 
-export async function getStuckProcessingJobs(databaseUrl: string): Promise<ProcessingJob[]> {
-	const sql = database(databaseUrl);
+export async function getStuckProcessingJobs(db: D1Database): Promise<ProcessingJob[]> {
+	const sql = database(db);
 	// We want jobs that have been processing for more than 15 minutes
 	const rows = await sql`
 		SELECT id AS "versionId", prescription_id AS "prescriptionId"

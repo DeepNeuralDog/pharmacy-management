@@ -1,3 +1,5 @@
+import { bytesToBase64 } from '$lib/server/image-storage';
+import { env } from '$env/dynamic/private';
 import type { RequestHandler } from './$types';
 import { getBenchmarkImageSource, saveDrivingModelResponse, saveBenchmarkResults, updateBenchmarkStatus } from '$lib/server/benchmarkDb';
 import { DRIVING_MODEL, BENCHMARK_MODELS } from '$lib/server/config';
@@ -37,6 +39,7 @@ async function executeModel(
 
 		try {
 			const result = await extractWithGemini({
+				apiKey: env.GEMINI_API_KEY,
 				imageBase64,
 				mimeType,
 				model,
@@ -114,7 +117,7 @@ export const GET: RequestHandler = async ({ params, locals, platform }) => {
 	}
 
 	// Convert image to base64
-	const imageBase64 = btoa(String.fromCharCode(...imageData.data));
+	const imageBase64 = bytesToBase64(imageData.data);
 	const mimeType = imageData.mimeType;
 
 	const allModels = [DRIVING_MODEL, ...BENCHMARK_MODELS];

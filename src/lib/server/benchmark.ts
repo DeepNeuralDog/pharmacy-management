@@ -1,3 +1,4 @@
+import { env } from '$env/dynamic/private';
 /**
  * Benchmark execution module with concurrent model execution,
  * staggered delays, retry logic with exponential backoff, and queue management.
@@ -60,6 +61,7 @@ async function executeWithRetry(
 
 		try {
 			const result = await extractWithGemini({
+				apiKey: env.GEMINI_API_KEY,
 				imageBase64,
 				mimeType,
 				model,

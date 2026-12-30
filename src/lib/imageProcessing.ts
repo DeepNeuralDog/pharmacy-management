@@ -1,3 +1,5 @@
+import { MAX_COMPRESSED_IMAGE_BYTES, MAX_UPLOAD_BYTES, PRESCRIPTION_IMAGE_MAX_EDGE } from './upload-limits';
+
 /**
  * Client-side image processing utilities for benchmarking.
  * Uses canvas for resizing to avoid server-side sharp dependency issues with Cloudflare.
@@ -32,49 +34,66 @@ function loadImage(file: File): Promise<HTMLImageElement> {
 	return new Promise((resolve, reject) => {
 		const img = new Image();
 		img.onload = () => resolve(img);
-		img.onerror = reject;
+		img.onerror = () => {
+			URL.revokeObjectURL(img.src);
+			reject(new Error('Could not read this image.'));
+		};
 		img.src = URL.createObjectURL(file);
 	});
 }
 
-/**
- * Resize an image using canvas
- */
-function resizeImage(
+/** Encode a resized image, reducing quality and dimensions until it fits D1. */
+async function compressLoadedImage(
 	img: HTMLImageElement,
 	maxWidth: number,
-	maxHeight: number,
-	mimeType: string,
-	quality: number = 0.9
-): { dataUrl: string; width: number; height: number } {
-	let width = img.width;
-	let height = img.height;
-
-	// Only resize if larger than max
-	if (width > maxWidth || height > maxHeight) {
-		const ratio = Math.min(maxWidth / width, maxHeight / height);
-		width = Math.round(width * ratio);
-		height = Math.round(height * ratio);
-	}
-
+	maxHeight: number
+): Promise<{ blob: Blob; width: number; height: number }> {
+	const ratio = Math.min(1, maxWidth / img.naturalWidth, maxHeight / img.naturalHeight);
+	let width = Math.max(1, Math.round(img.naturalWidth * ratio));
+	let height = Math.max(1, Math.round(img.naturalHeight * ratio));
 	const canvas = document.createElement('canvas');
-	canvas.width = width;
-	canvas.height = height;
-
 	const ctx = canvas.getContext('2d');
-	if (!ctx) {
-		throw new Error('Failed to get canvas context');
+	if (!ctx) throw new Error('Image processing is unavailable in this browser.');
+	for (let pass = 0; pass < 8; pass++) {
+		canvas.width = width;
+		canvas.height = height;
+		ctx.fillStyle = '#fff';
+		ctx.fillRect(0, 0, width, height);
+		ctx.imageSmoothingEnabled = true;
+		ctx.imageSmoothingQuality = 'high';
+		ctx.drawImage(img, 0, 0, width, height);
+		for (const quality of [0.88, 0.82, 0.76, 0.70, 0.64]) {
+			const blob = await new Promise<Blob>((resolve, reject) => {
+				canvas.toBlob((value) => value ? resolve(value) : reject(new Error('JPEG encoding failed.')), 'image/jpeg', quality);
+			});
+			if (blob.size <= MAX_COMPRESSED_IMAGE_BYTES) return { blob, width, height };
+		}
+		if (Math.max(width, height) <= 1000) break;
+		width = Math.max(1, Math.round(width * 0.82));
+		height = Math.max(1, Math.round(height * 0.82));
 	}
+	throw new Error('This image could not be compressed sufficiently. Please crop it or use a clearer, smaller image.');
+}
 
-	// Use high-quality image smoothing
-	ctx.imageSmoothingEnabled = true;
-	ctx.imageSmoothingQuality = 'high';
-	ctx.drawImage(img, 0, 0, width, height);
+export async function compressPrescriptionImage(file: File): Promise<File> {
+	if (file.size > MAX_UPLOAD_BYTES) throw new Error('The original file must be 10 MiB or smaller.');
+	const img = await loadImage(file);
+	try {
+		const { blob } = await compressLoadedImage(img, PRESCRIPTION_IMAGE_MAX_EDGE, PRESCRIPTION_IMAGE_MAX_EDGE);
+		const name = file.name.replace(/\.[^.]*$/, '') || 'prescription';
+		return new File([blob], `${name}.jpg`, { type: 'image/jpeg' });
+	} finally {
+		URL.revokeObjectURL(img.src);
+	}
+}
 
-	// Convert to data URL
-	const dataUrl = canvas.toDataURL(mimeType, quality);
-
-	return { dataUrl, width, height };
+async function blobToBase64(blob: Blob): Promise<string> {
+	const bytes = new Uint8Array(await blob.arrayBuffer());
+	let binary = '';
+	for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+		binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
+	}
+	return btoa(binary);
 }
 
 /**
@@ -141,37 +160,22 @@ export async function processImageForBenchmark(
 	file: File,
 	settings: ImageSettings = DEFAULT_SETTINGS
 ): Promise<ProcessedImage> {
-	// Load the image
+	if (file.size > MAX_UPLOAD_BYTES) throw new Error('The original file must be 10 MiB or smaller.');
 	const img = await loadImage(file);
-	const originalResolution = `${img.width}x${img.height}`;
-
-	// Determine output MIME type (preserve original for JPEG/PNG, use JPEG for others)
-	const outputMimeType = ['image/jpeg', 'image/png', 'image/webp'].includes(file.type)
-		? file.type
-		: 'image/jpeg';
-
-	// Resize main image
-	const resized = resizeImage(img, settings.maxWidth, settings.maxHeight, outputMimeType);
-	const storedResolution = `${resized.width}x${resized.height}`;
-
-	// Create thumbnail
-	const thumbnailDataUrl = createThumbnail(
-		img,
-		settings.thumbnailWidth,
-		settings.thumbnailHeight,
-		outputMimeType
-	);
-
-	// Clean up object URL
-	URL.revokeObjectURL(img.src);
-
-	return {
-		imageBase64: extractBase64(resized.dataUrl),
-		thumbnailBase64: extractBase64(thumbnailDataUrl),
-		mimeType: outputMimeType,
-		originalResolution,
-		storedResolution
-	};
+	try {
+		const originalResolution = `${img.naturalWidth}x${img.naturalHeight}`;
+		const resized = await compressLoadedImage(img, settings.maxWidth, settings.maxHeight);
+		const thumbnail = createThumbnail(img, settings.thumbnailWidth, settings.thumbnailHeight, 'image/jpeg');
+		return {
+			imageBase64: await blobToBase64(resized.blob),
+			thumbnailBase64: extractBase64(thumbnail),
+			mimeType: 'image/jpeg',
+			originalResolution,
+			storedResolution: `${resized.width}x${resized.height}`
+		};
+	} finally {
+		URL.revokeObjectURL(img.src);
+	}
 }
 
 /**

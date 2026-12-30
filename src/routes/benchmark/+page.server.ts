@@ -66,11 +66,11 @@ export const actions: Actions = {
 		let benchmarkId: number;
 
 		try {
-			// Convert base64 to Uint8Array for R2 storage
+			// Convert base64 to Uint8Array for D1 storage
 			const imageData = base64ToUint8Array(imageBase64);
 			const thumbnailData = base64ToUint8Array(thumbnailBase64);
 
-			// Create benchmark record with R2 storage
+			// Create benchmark record with D1 storage
 			benchmarkId = await createBenchmark({
 				imageData,
 				thumbnailData,

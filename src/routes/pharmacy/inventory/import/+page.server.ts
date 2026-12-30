@@ -1,10 +1,8 @@
-import { neon } from '@neondatabase/serverless';
+import { sql } from '$lib/server/d1';
 import { fail, redirect } from '@sveltejs/kit';
-import { DATABASE_URL } from '$lib/server/config';
 import { getProducts, getProductById, createStockBatch, getSuppliers, calculateBaseUnits } from '$lib/server/pharmacy';
 import type { PageServerLoad, Actions } from './$types';
 
-const sql = neon(DATABASE_URL || 'postgresql://placeholder:placeholder@invalid.invalid/database?sslmode=require');
 
 export const load: PageServerLoad = async ({ url }) => {
 	const preSelectedProductId = url.searchParams.get('product');

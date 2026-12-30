@@ -5,6 +5,7 @@
 	import type { SubmitFunction } from "@sveltejs/kit";
 	import type { ActionData, PageData } from "./$types";
 	import Header from "$lib/Header.svelte";
+	import { compressPrescriptionImage } from "$lib/imageProcessing";
 	import PrescriptionEditor from "$lib/PrescriptionEditor.svelte";
 	import ProcessingNotice, {
 		type ProcessingNotice as ProcessingNoticeData,
@@ -72,7 +73,20 @@
 
 	onDestroy(stopPolling);
 
-	const submitWithLoading: SubmitFunction = () => {
+	const submitWithLoading: SubmitFunction = async ({ formData, cancel }) => {
+		const file = formData.get("prescription");
+		if (file instanceof File && file.type.startsWith("image/")) {
+			isGenerating = true;
+			try {
+				const compressed = await compressPrescriptionImage(file);
+				formData.set("prescription", compressed, compressed.name);
+			} catch (error) {
+				cancel();
+				isGenerating = false;
+				notify("error", error instanceof Error ? error.message : "Image compression failed.");
+				return;
+			}
+		}
 		stopPolling();
 		liveResult = null;
 		notice = null;
@@ -286,7 +300,7 @@
 							</div>
 							<strong>Choose a file or capture image</strong>
 							<span class="dropzone-hint">Drag and drop your document here or browse your system</span>
-							<span class="dropzone-meta">MAX 10MB · HIPAA SECURED</span>
+							<span class="dropzone-meta">Images are resized and saved as JPEG · PDF up to 10 MiB</span>
 							<input
 								id="prescription"
 								name="prescription"

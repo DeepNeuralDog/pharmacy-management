@@ -410,14 +410,7 @@ export async function extractWithGemini(input: {
 	apiKey?: string;
 	signal?: AbortSignal;
 }): Promise<{ data: Record<string, unknown>; usage: { inputTokens: number; outputTokens: number } }> {
-	// Lazy import env to avoid issues in worker context
-	let apiKey = input.apiKey;
-	if (!apiKey) {
-		const { env } = await import('$env/dynamic/private');
-		apiKey = env.GEMINI_API_KEY;
-	}
-	if (!apiKey) {
-		throw new Error('GEMINI_API_KEY not configured');
-	}
+	const apiKey = input.apiKey;
+	if (!apiKey) throw new Error('GEMINI_API_KEY not configured');
 	return extractWithGeminiInternal({ ...input, apiKey });
 }

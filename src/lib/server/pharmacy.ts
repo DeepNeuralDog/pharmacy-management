@@ -450,7 +450,7 @@ export async function getSuppliers(
 ): Promise<Supplier[]> {
 	const results = await sql`
 		SELECT * FROM suppliers
-		WHERE status = ${status === 'all' || !status ? sql`status` : status}
+		WHERE (${!status || status === 'all' ? 1 : 0} = 1 OR status = ${status ?? null})
 		ORDER BY name ASC
 	` as Record<string, unknown>[];
 

@@ -1,13 +1,6 @@
-import { neon } from '@neondatabase/serverless';
-import type { R2Bucket } from '@cloudflare/workers-types';
-import { DATABASE_URL, DEFAULT_MODEL, type Model } from './config';
-
-// Keep the query function type stable for Svelte's generated server types.
-// A missing real URL will fail against this deliberately invalid host instead
-// of silently using a real database credential embedded in source.
-const sql = neon(
-	DATABASE_URL || 'postgresql://placeholder:placeholder@invalid.invalid/database?sslmode=require'
-);
+import { sql, raw, getDb } from './d1';
+import { storeImage, loadImage, deleteImageIfUnused } from './image-storage';
+import { DEFAULT_MODEL, type Model } from './config';
 
 export type PrescriptionVersion = {
 	id: number;
@@ -165,12 +158,12 @@ const toVersion = (row: Record<string, any>): PrescriptionVersion => ({
 	updatedAt: String(row.updated_at)
 });
 
-const uploadSelect = sql`
+const uploadSelect = raw(`
 	id, filename, mime_type, file_size, model, status, extracted_data,
 	processing_error, processing_attempts, completed_at, current_version, created_at, updated_at,
 	(SELECT id FROM prescription_versions v WHERE v.prescription_id = prescription_uploads.id
 		AND v.version = prescription_uploads.current_version) AS current_version_id
-`;
+`);
 
 export async function savePrescriptionUpload(input: {
 	filename: string;
@@ -180,23 +173,15 @@ export async function savePrescriptionUpload(input: {
 	model: Model;
 	platform?: App.Platform;
 }): Promise<PrescriptionUpload> {
-	const storageKey = input.platform?.env?.PRESCRIPTION_BUCKET
-		? `prescriptions/${Date.now()}-${input.filename.replace(/[^a-zA-Z0-9.-]/g, '_')}`
-		: null;
-
-	if (storageKey && input.platform?.env?.PRESCRIPTION_BUCKET) {
-		await input.platform.env.PRESCRIPTION_BUCKET.put(storageKey, input.fileData, {
-			httpMetadata: { contentType: input.mimeType }
-		});
-	}
+	const storageKey = await storeImage(getDb(), input.fileData, 'prescriptions');
 
 	const [row] = await sql`
 		INSERT INTO prescription_uploads (
-			filename, mime_type, file_size, storage_key, original_data, model, status, extracted_data,
+			filename, mime_type, file_size, storage_key, model, status, extracted_data,
 			current_version
 		)
 		VALUES (
-			${input.filename}, ${input.mimeType}, ${input.fileSize}, ${storageKey}, ${storageKey ? null : input.fileData},
+			${input.filename}, ${input.mimeType}, ${input.fileSize}, ${storageKey},
 			${input.model}, 'queued', ${JSON.stringify(emptyExtractedData())}, 1
 		)
 		RETURNING id
@@ -216,32 +201,15 @@ export async function getPrescriptionUpload(id: number) {
 	return row ? toUpload(row) : null;
 }
 
-/**
- * Delete a prescription and all its associated data.
- * Cascade deletes: prescription_versions, finetuning_corrections
- * Also deletes R2 stored image if bucket is provided.
- */
-export async function deletePrescription(id: number, bucket?: R2Bucket): Promise<void> {
-	// Get storage key for R2 cleanup
-	const [row] = await sql`
-		SELECT storage_key FROM prescription_uploads WHERE id = ${id}
-	`;
-
-	if (!row) {
-		throw new Error('Prescription not found');
-	}
-
-	// Delete R2 object if exists
-	if (bucket && row.storage_key) {
-		try {
-			await bucket.delete(row.storage_key);
-		} catch (e) {
-			console.warn(`Failed to delete R2 object ${row.storage_key}:`, e);
-		}
-	}
-
-	// Delete prescription - cascade will delete versions and finetuning_corrections
+/** Delete the prescription and any images no longer referenced by corrections. */
+export async function deletePrescription(id: number): Promise<void> {
+	const [row] = await sql`SELECT storage_key FROM prescription_uploads WHERE id = ${id}`;
+	if (!row) throw new Error('Prescription not found');
+	const corrections = await sql`SELECT image_url FROM finetuning_corrections WHERE prescription_id = ${id}`;
 	await sql`DELETE FROM prescription_uploads WHERE id = ${id}`;
+	for (const key of new Set([row.storage_key, ...corrections.map((item) => item.image_url)])) {
+		if (key) await deleteImageIfUnused(getDb(), String(key));
+	}
 }
 
 export async function listPrescriptionUploads() {
@@ -285,26 +253,15 @@ export async function acknowledgeCompletionNotification(id: number) {
 
 export async function getPrescriptionSource(id: number, platform?: App.Platform) {
 	const [row] = await sql`
-		SELECT ${uploadSelect}, storage_key, encode(original_data, 'base64') AS original_data
+		SELECT ${uploadSelect}, storage_key
 		FROM prescription_uploads
 		WHERE id = ${id}
 	`;
 
 	if (!row) return null;
 
-	let fileData: Uint8Array;
-	if (row.storage_key) {
-		if (!platform?.env?.PRESCRIPTION_BUCKET) {
-			throw new Error('R2 bucket binding (PRESCRIPTION_BUCKET) is not configured in this environment, but the file is stored in R2.');
-		}
-		const object = await platform.env.PRESCRIPTION_BUCKET.get(String(row.storage_key));
-		if (!object) throw new Error('Object not found in R2 storage.');
-		fileData = new Uint8Array(await object.arrayBuffer());
-	} else if (row.original_data) {
-		fileData = Uint8Array.from(atob(String(row.original_data)), (character) => character.charCodeAt(0));
-	} else {
-		throw new Error('No original_data or storage_key found.');
-	}
+	if (!row.storage_key) throw new Error('No image key found for the upload.');
+	const fileData = await loadImage(getDb(), String(row.storage_key));
 
 	return {
 		upload: toUpload(row),
@@ -387,45 +344,22 @@ export async function getPrescriptionVersion(prescriptionId: number, version: nu
 }
 
 export async function createPrescriptionVersion(prescriptionId: number, model: Model) {
-	// Lock the parent row before calculating MAX(version). Without this lock,
-	// two regeneration requests can both select the same next version and one
-	// of them will fail on the (prescription_id, version) unique constraint.
+	// A single INSERT computes the next version atomically in SQLite.
 	const [row] = await sql`
-		WITH locked_upload AS (
-			SELECT id
-			FROM prescription_uploads
-			WHERE id = ${prescriptionId}
-			FOR UPDATE
-		), inserted_version AS (
-			INSERT INTO prescription_versions (prescription_id, version, model, extracted_data)
-			SELECT locked_upload.id,
-				COALESCE(MAX(prescription_versions.version), 0) + 1,
-				${model}, ${JSON.stringify(emptyExtractedData())}
-			FROM locked_upload
-			LEFT JOIN prescription_versions ON prescription_versions.prescription_id = locked_upload.id
-			GROUP BY locked_upload.id
-			RETURNING id, prescription_id, version, model, status, extracted_data,
-				processing_error, processing_attempts, completed_at, created_at, updated_at
-		)
-		, updated_upload AS (
-			UPDATE prescription_uploads
-			SET current_version = inserted_version.version, model = ${model}, status = 'queued',
-				extracted_data = ${JSON.stringify(emptyExtractedData())}, processing_error = NULL,
-				processing_attempts = 0, completed_at = NULL, updated_at = NOW()
-			FROM inserted_version
-			WHERE prescription_uploads.id = inserted_version.prescription_id
-			RETURNING prescription_uploads.id
-		)
-		SELECT inserted_version.id, inserted_version.prescription_id, inserted_version.version,
-			inserted_version.model, inserted_version.status, inserted_version.extracted_data,
-			inserted_version.processing_error, inserted_version.processing_attempts, inserted_version.completed_at,
-			inserted_version.created_at, inserted_version.updated_at
-		FROM inserted_version
-		JOIN updated_upload ON updated_upload.id = inserted_version.prescription_id
+		INSERT INTO prescription_versions (prescription_id, version, model, extracted_data)
+		SELECT id, (SELECT COALESCE(MAX(version), 0) + 1 FROM prescription_versions WHERE prescription_id = ${prescriptionId}),
+			${model}, ${JSON.stringify(emptyExtractedData())}
+		FROM prescription_uploads WHERE id = ${prescriptionId}
+		RETURNING *
 	`;
-
 	if (!row) throw new Error(`Prescription ${prescriptionId} was not found.`);
-
+	await sql`
+		UPDATE prescription_uploads
+		SET current_version = ${row.version}, model = ${model}, status = 'queued',
+			extracted_data = ${JSON.stringify(emptyExtractedData())}, processing_error = NULL,
+			processing_attempts = 0, completed_at = NULL, updated_at = NOW()
+		WHERE id = ${prescriptionId} AND current_version <= ${row.version}
+	`;
 	return toVersion(row);
 }
 
@@ -486,37 +420,28 @@ export async function markProcessingCompleted(
 	}
 ) {
 	const [row] = await sql`
-		WITH completed AS (
-		UPDATE prescription_versions
-		SET status = 'completed', processing_error = NULL,
-			completed_at = COALESCE(completed_at, NOW()),
-			extracted_data = ${JSON.stringify(extractedData)},
-			input_tokens = ${usage?.inputTokens ?? null},
-			output_tokens = ${usage?.outputTokens ?? null},
+		UPDATE prescription_versions SET status = 'completed', processing_error = NULL,
+			completed_at = COALESCE(completed_at, NOW()), extracted_data = ${JSON.stringify(extractedData)},
+			input_tokens = ${usage?.inputTokens ?? null}, output_tokens = ${usage?.outputTokens ?? null},
 			cached_input_tokens = ${usage?.cachedInputTokens ?? 0},
-			provider_cost_usd = ${usage?.providerCostUsd ?? null},
-			generation_id = ${usage?.generationId ?? null},
+			provider_cost_usd = ${usage?.providerCostUsd ?? null}, generation_id = ${usage?.generationId ?? null},
 			updated_at = NOW()
 		WHERE id = ${versionId} AND prescription_id = ${prescriptionId}
-		RETURNING id, prescription_id, version, model, status, extracted_data,
-			processing_error, processing_attempts, input_tokens, output_tokens,
-			cached_input_tokens, provider_cost_usd, generation_id, completed_at, created_at, updated_at
-		), updated_upload AS (
-		UPDATE prescription_uploads
-		SET status = 'completed', processing_error = NULL,
-			completed_at = COALESCE(prescription_uploads.completed_at, NOW()),
-			extracted_data = completed.extracted_data, model = completed.model, updated_at = NOW()
-		FROM completed
-		WHERE prescription_uploads.id = completed.prescription_id
-			AND prescription_uploads.current_version = completed.version
-		), notification AS (
-			INSERT INTO processing_notifications (prescription_id, version_id, event_type)
-			SELECT prescription_id, id, 'completed' FROM completed
-			ON CONFLICT (version_id, event_type) DO NOTHING
-		)
-		SELECT * FROM completed
+		RETURNING *
 	`;
-
+	if (row) {
+		await sql`
+			UPDATE prescription_uploads SET status = 'completed', processing_error = NULL,
+				completed_at = COALESCE(completed_at, NOW()), extracted_data = ${extractedData},
+				model = ${row.model}, updated_at = NOW()
+			WHERE id = ${prescriptionId} AND current_version = ${row.version}
+		`;
+		await sql`
+			INSERT INTO processing_notifications (prescription_id, version_id, event_type)
+			VALUES (${prescriptionId}, ${versionId}, 'completed')
+			ON CONFLICT (version_id, event_type) DO NOTHING
+		`;
+	}
 	return row ? getPrescriptionVersion(prescriptionId, Number(row.version)) : null;
 }
 
@@ -617,16 +542,19 @@ export async function saveFinetuningCorrection(input: {
 	versionId: number;
 	correctedData: Record<string, unknown>;
 	imageData: Uint8Array;
+	platform?: App.Platform;
 	imageMimeType: string;
 	editorKey?: string;
 }) {
+	const imageKey = await storeImage(getDb(), input.imageData, 'corrections');
+
 	const [row] = await sql`
 		INSERT INTO finetuning_corrections (
-			prescription_id, version_id, corrected_data, image_data, image_mime_type, editor_key
+			prescription_id, version_id, corrected_data, image_url, image_mime_type, editor_key
 		)
 		VALUES (
 			${input.prescriptionId}, ${input.versionId}, ${JSON.stringify(input.correctedData)},
-			${input.imageData}, ${input.imageMimeType}, ${input.editorKey ?? null}
+			${imageKey}, ${input.imageMimeType}, ${input.editorKey ?? null}
 		)
 		RETURNING id, created_at
 	`;
@@ -669,7 +597,8 @@ export async function listFinetuningCorrections(): Promise<FinetuningCorrection[
  * Delete a finetune correction by ID.
  */
 export async function deleteFinetuningCorrection(id: number): Promise<void> {
-	await sql`DELETE FROM finetuning_corrections WHERE id = ${id}`;
+	const [row] = await sql`DELETE FROM finetuning_corrections WHERE id = ${id} RETURNING image_url`;
+	if (row?.image_url) await deleteImageIfUnused(getDb(), String(row.image_url));
 }
 
 export async function listCostRecords(): Promise<CostRecord[]> {

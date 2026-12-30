@@ -1,7 +1,8 @@
-import { neon } from '@neondatabase/serverless';
+import { sql, getDb } from '$lib/server/d1';
+import { storeImage, base64ToBytes } from '$lib/server/image-storage';
 import { fail, redirect } from '@sveltejs/kit';
 import { env } from '$env/dynamic/private';
-import { DATABASE_URL, MODELS, type Model } from '$lib/server/config';
+import { MODELS, type Model } from '$lib/server/config';
 import { 
 	getProducts, createProduct, createSale, addSaleItem, completeSale, calculateBaseUnits,
 	getSuggestedBaseUnit, getSuggestedPrimaryPack, getDefaultUnitsPerPrimaryPack, getDefaultPricingUnit
@@ -10,9 +11,7 @@ import { getAppSettings } from '$lib/server/db';
 import { extractPrescription } from '$lib/server/ai';
 import { matchAllMedications, type ExtractedMedication } from '$lib/server/strengthMatcher';
 import type { PageServerLoad, Actions } from './$types';
-import type { R2Bucket } from '@cloudflare/workers-types';
 
-const sql = neon(DATABASE_URL || 'postgresql://placeholder:placeholder@invalid.invalid/database?sslmode=require');
 
 export const load: PageServerLoad = async ({ url }) => {
 	const search = url.searchParams.get('search') || undefined;
@@ -340,21 +339,9 @@ export const actions: Actions = {
 		try {
 			let imageUrl: string | null = null;
 
-			// Upload image to R2 if available
-			if (imageBase64 && platform?.env?.PRESCRIPTION_BUCKET) {
-				const bucket = platform.env.PRESCRIPTION_BUCKET as R2Bucket;
-				const timestamp = Date.now();
-				const key = `corrections/${timestamp}-${Math.random().toString(36).slice(2, 8)}.${imageMimeType.split('/')[1] || 'jpg'}`;
-				
-				// Convert base64 to binary
-				const base64Data = imageBase64.replace(/^data:[^;]+;base64,/, '');
-				const binaryData = Uint8Array.from(atob(base64Data), c => c.charCodeAt(0));
-				
-				await bucket.put(key, binaryData, {
-					httpMetadata: { contentType: imageMimeType }
-				});
-				
-				imageUrl = key;
+			if (imageBase64) {
+				const data = base64ToBytes(imageBase64.replace(/^data:[^;]+;base64,/, ''));
+				imageUrl = await storeImage(getDb(), data, 'corrections');
 			}
 
 			// Save to finetuning_corrections table

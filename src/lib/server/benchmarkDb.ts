@@ -2,15 +2,12 @@
  * Database operations for the benchmarking system.
  */
 
-import { neon } from '@neondatabase/serverless';
-import type { R2Bucket } from '@cloudflare/workers-types';
-import { DATABASE_URL } from './config';
+import { sql, getDb } from './d1';
+import { storeImage, loadImage, deleteImageIfUnused } from './image-storage';
+import { MAX_COMPRESSED_IMAGE_BYTES } from '../upload-limits';
 import { calculateBenchmarkLoss, type BenchmarkWeights, type BenchmarkLossResult } from './loss';
 import type { ModelResult } from './benchmark';
 
-const sql = neon(
-	DATABASE_URL || 'postgresql://placeholder:placeholder@invalid.invalid/database?sslmode=require'
-);
 
 // ============================================================================
 // BENCHMARK CRUD
@@ -58,7 +55,7 @@ export interface BenchmarkResult {
 }
 
 /**
- * Create a new benchmark record with images stored in R2
+ * Create a new benchmark record with images stored in D1
  */
 export async function createBenchmark(
 	data: {
@@ -70,24 +67,12 @@ export async function createBenchmark(
 	},
 	platform?: App.Platform
 ): Promise<number> {
-	if (!platform?.env?.PRESCRIPTION_BUCKET) {
-		throw new Error('R2 bucket binding (PRESCRIPTION_BUCKET) is not configured.');
+	if (data.imageData.length > MAX_COMPRESSED_IMAGE_BYTES || data.thumbnailData.length > MAX_COMPRESSED_IMAGE_BYTES) {
+		throw new Error('Benchmark image exceeds the D1 image size limit.');
 	}
+	const imageKey = await storeImage(getDb(), data.imageData, 'benchmarks');
+	const thumbnailKey = await storeImage(getDb(), data.thumbnailData, 'thumbnails');
 
-	// Generate storage keys
-	const timestamp = Date.now();
-	const imageKey = `benchmarks/${timestamp}-image`;
-	const thumbnailKey = `benchmarks/${timestamp}-thumb`;
-
-	// Upload to R2
-	await platform.env.PRESCRIPTION_BUCKET.put(imageKey, data.imageData, {
-		httpMetadata: { contentType: data.mimeType }
-	});
-	await platform.env.PRESCRIPTION_BUCKET.put(thumbnailKey, data.thumbnailData, {
-		httpMetadata: { contentType: data.mimeType }
-	});
-
-	// Insert record with R2 URLs
 	const result = await sql`
 		INSERT INTO benchmarks (
 			image_url, thumbnail_url, mime_type, 
@@ -279,9 +264,9 @@ export async function listBenchmarks(limit: number = 50): Promise<
 			b.thumbnail_url as "thumbnailUrl",
 			b.mime_type as "mimeType",
 			b.status,
-			b.ground_truth->'patient'->>'name' as "patientName",
-			jsonb_array_length(COALESCE(b.ground_truth->'medications', '[]'::jsonb)) as "medCount",
-			b.ground_truth->>'prescriptionDate' as "prescriptionDate",
+			json_extract(b.ground_truth, '$.patient.name') as "patientName",
+			COALESCE(json_array_length(b.ground_truth, '$.medications'), 0) as "medCount",
+			json_extract(b.ground_truth, '$.prescriptionDate') as "prescriptionDate",
 			AVG(r.latency_ms) as "avgLatencyMs",
 			b.created_at as "createdAt"
 		FROM benchmarks b
@@ -478,6 +463,16 @@ export interface ModelAnalytics {
  */
 export async function getModelAnalytics(): Promise<ModelAnalytics[]> {
 	const results = await sql`
+		WITH ranked AS (
+			SELECT model, latency_ms,
+				ROW_NUMBER() OVER (PARTITION BY model ORDER BY latency_ms) AS rn,
+				COUNT(*) OVER (PARTITION BY model) AS n
+			FROM benchmark_results
+			WHERE benchmark_id IN (SELECT id FROM benchmarks WHERE status = 'graded') AND loss_total IS NOT NULL
+		), medians AS (
+			SELECT model, AVG(latency_ms) AS median FROM ranked
+			WHERE rn IN ((n + 1) / 2, (n + 2) / 2) GROUP BY model
+		)
 		SELECT 
 			model,
 			COUNT(*)::int as "sampleCount",
@@ -488,8 +483,10 @@ export async function getModelAnalytics(): Promise<ModelAnalytics[]> {
 			AVG(loss_diagnosis) as "avgDiagnosisLoss",
 			AVG(loss_medications) as "avgMedicationsLoss",
 			AVG(latency_ms) as "avgLatencyMs",
-			PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY latency_ms) as "medianLatencyMs",
-			VARIANCE(loss_total) as "varianceTotal"
+			(SELECT median FROM medians WHERE medians.model = benchmark_results.model) as "medianLatencyMs",
+			CASE WHEN COUNT(loss_total) > 1 THEN
+				MAX(0, SUM(loss_total * loss_total) - SUM(loss_total) * SUM(loss_total) / COUNT(loss_total)) / (COUNT(loss_total) - 1)
+				ELSE 0 END as "varianceTotal"
 		FROM benchmark_results
 		WHERE benchmark_id IN (SELECT id FROM benchmarks WHERE status = 'graded')
 		  AND loss_total IS NOT NULL
@@ -522,19 +519,19 @@ export interface FieldVariance {
  */
 export async function getFieldVarianceAnalysis(): Promise<FieldVariance[]> {
 	const results = await sql`
-		SELECT 'patient' as field, VARIANCE(loss_patient) as variance 
+		SELECT 'patient' as field, CASE WHEN COUNT(loss_patient) > 1 THEN MAX(0, SUM(loss_patient * loss_patient) - SUM(loss_patient) * SUM(loss_patient) / COUNT(loss_patient)) / (COUNT(loss_patient) - 1) ELSE 0 END as variance
 		FROM benchmark_results WHERE loss_patient IS NOT NULL
 		UNION ALL 
-		SELECT 'prescriber', VARIANCE(loss_prescriber) 
+		SELECT 'prescriber', CASE WHEN COUNT(loss_prescriber) > 1 THEN MAX(0, SUM(loss_prescriber * loss_prescriber) - SUM(loss_prescriber) * SUM(loss_prescriber) / COUNT(loss_prescriber)) / (COUNT(loss_prescriber) - 1) ELSE 0 END
 		FROM benchmark_results WHERE loss_prescriber IS NOT NULL
 		UNION ALL 
-		SELECT 'prescriptionDate', VARIANCE(loss_prescription_date) 
+		SELECT 'prescriptionDate', CASE WHEN COUNT(loss_prescription_date) > 1 THEN MAX(0, SUM(loss_prescription_date * loss_prescription_date) - SUM(loss_prescription_date) * SUM(loss_prescription_date) / COUNT(loss_prescription_date)) / (COUNT(loss_prescription_date) - 1) ELSE 0 END
 		FROM benchmark_results WHERE loss_prescription_date IS NOT NULL
 		UNION ALL 
-		SELECT 'diagnosis', VARIANCE(loss_diagnosis) 
+		SELECT 'diagnosis', CASE WHEN COUNT(loss_diagnosis) > 1 THEN MAX(0, SUM(loss_diagnosis * loss_diagnosis) - SUM(loss_diagnosis) * SUM(loss_diagnosis) / COUNT(loss_diagnosis)) / (COUNT(loss_diagnosis) - 1) ELSE 0 END
 		FROM benchmark_results WHERE loss_diagnosis IS NOT NULL
 		UNION ALL 
-		SELECT 'medications', VARIANCE(loss_medications) 
+		SELECT 'medications', CASE WHEN COUNT(loss_medications) > 1 THEN MAX(0, SUM(loss_medications * loss_medications) - SUM(loss_medications) * SUM(loss_medications) / COUNT(loss_medications)) / (COUNT(loss_medications) - 1) ELSE 0 END
 		FROM benchmark_results WHERE loss_medications IS NOT NULL
 		ORDER BY variance DESC
 	`;
@@ -572,9 +569,11 @@ export async function getBestModelPerField(): Promise<BestModelPerField[]> {
 			SELECT model, 'medications', AVG(loss_medications) 
 			FROM benchmark_results WHERE loss_medications IS NOT NULL GROUP BY model
 		)
-		SELECT DISTINCT ON (field) field, model, avg_loss as "avgLoss"
-		FROM field_avgs
-		ORDER BY field, avg_loss ASC
+		SELECT field, model, avg_loss as "avgLoss"
+		FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY field ORDER BY avg_loss, model) AS rank
+			FROM field_avgs)
+		WHERE rank = 1
+		ORDER BY field
 	`;
 
 	return results.map((row: any) => ({
@@ -649,7 +648,7 @@ export async function getAllBenchmarkResultsForAnalysis(): Promise<
 }
 
 /**
- * Get benchmark image data from R2 storage
+ * Get benchmark image data from D1 storage
  */
 export async function getBenchmarkImageSource(
 	id: number,
@@ -667,18 +666,8 @@ export async function getBenchmarkImageSource(
 	const row = rows[0];
 	const storageKey = isThumbnail ? row.thumbnail_url : row.image_url;
 
-	if (!storageKey) {
-		throw new Error('Benchmark image not migrated to R2 storage.');
-	}
-
-	if (!platform?.env?.PRESCRIPTION_BUCKET) {
-		throw new Error('R2 bucket binding (PRESCRIPTION_BUCKET) is not configured.');
-	}
-
-	const object = await platform.env.PRESCRIPTION_BUCKET.get(String(storageKey));
-	if (!object) throw new Error('Object not found in R2 storage.');
-
-	const data = new Uint8Array(await object.arrayBuffer());
+	if (!storageKey) throw new Error('Benchmark image is missing.');
+	const data = await loadImage(getDb(), String(storageKey));
 	return { data, mimeType: String(row.mime_type) };
 }
 
@@ -686,14 +675,11 @@ export async function getBenchmarkImageSource(
  * Delete a benchmark and its associated data.
  * - Deletes finetuning_corrections (cascaded by FK on benchmark_id)
  * - Deletes benchmark_results (cascaded by FK)
- * - Deletes R2 images (image and thumbnail)
+ * - Deletes stored images (image and thumbnail)
  * - Deletes the benchmark record itself
  */
-export async function deleteBenchmark(
-	benchmarkId: number,
-	bucket?: R2Bucket
-): Promise<void> {
-	// First get the benchmark to find image URLs for R2 cleanup
+export async function deleteBenchmark(benchmarkId: number): Promise<void> {
+	// First get the benchmark to find image URLs for image cleanup
 	const benchmark = await sql`
 		SELECT image_url, thumbnail_url FROM benchmarks WHERE id = ${benchmarkId}
 	`;
@@ -704,25 +690,14 @@ export async function deleteBenchmark(
 
 	const { image_url, thumbnail_url } = benchmark[0];
 
-	// Delete R2 objects if bucket is provided
-	if (bucket) {
-		const keysToDelete: string[] = [];
-		if (image_url) keysToDelete.push(image_url);
-		if (thumbnail_url) keysToDelete.push(thumbnail_url);
-
-		for (const key of keysToDelete) {
-			try {
-				await bucket.delete(key);
-			} catch (e) {
-				console.warn(`Failed to delete R2 object ${key}:`, e);
-			}
-		}
-	}
 
 	// Delete benchmark - cascade will delete:
 	// - benchmark_results (via FK)
 	// - finetuning_corrections with benchmark_id (via FK)
 	await sql`DELETE FROM benchmarks WHERE id = ${benchmarkId}`;
+	for (const key of [image_url, thumbnail_url]) {
+		if (key) await deleteImageIfUnused(getDb(), String(key));
+	}
 }
 
 /**
@@ -742,7 +717,7 @@ export async function saveFinetuningCorrectionFromBenchmark(
 
 	if (benchmark.length === 0) return;
 
-	// Store reference to the R2 image instead of copying data
+	// Store reference to the stored image instead of copying data
 	// Uses benchmark_id column (not prescription_id) for benchmark-sourced corrections
 	await sql`
 		INSERT INTO finetuning_corrections (

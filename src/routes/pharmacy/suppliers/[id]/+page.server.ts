@@ -1,10 +1,8 @@
-import { neon } from '@neondatabase/serverless';
+import { sql } from '$lib/server/d1';
 import { error, fail } from '@sveltejs/kit';
-import { DATABASE_URL } from '$lib/server/config';
 import { getSupplierById, updateSupplier } from '$lib/server/pharmacy';
 import type { PageServerLoad, Actions } from './$types';
 
-const sql = neon(DATABASE_URL || 'postgresql://placeholder:placeholder@invalid.invalid/database?sslmode=require');
 
 export const load: PageServerLoad = async ({ params }) => {
 	const id = parseInt(params.id, 10);

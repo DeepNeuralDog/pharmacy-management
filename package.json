@@ -6,11 +6,13 @@
   "scripts": {
     "dev": "vite dev",
     "build": "svelte-kit sync && vite build",
-    "deploy": "npm run build && wrangler pages deploy .svelte-kit/cloudflare",
+    "deploy": "npm run build && wrangler pages deploy .svelte-kit/cloudflare --project-name prescription-reader --branch main",
     "deploy:processor": "wrangler deploy --config wrangler.processor.jsonc",
     "preview": "vite preview",
     "check": "svelte-kit sync && svelte-check --tsconfig ./jsconfig.json",
-    "db:push": "sh -c 'set -a; [ ! -f .env ] || . ./.env; set +a; : \"${DATABASE_URL:?DATABASE_URL is required}\"; psql \"$DATABASE_URL\" -f db/schema.sql'"
+    "db:local": "wrangler d1 migrations apply prescription-db --local --config wrangler.processor.jsonc",
+    "db:migrate": "wrangler d1 migrations apply DB --remote --config wrangler.jsonc",
+    "test": "node --import tsx --test tests/*.test.ts"
   },
   "devDependencies": {
     "@sveltejs/adapter-cloudflare": "^7.0.2",
@@ -24,11 +26,11 @@
     "tsx": "^4.23.9",
     "typescript": "^5.9.2",
     "vite": "^7.1.3",
-    "wrangler": "^4.114.0"
+    "wrangler": "^4.114.0",
+    "@cloudflare/workers-types": "^5.20260804.1"
   },
   "dependencies": {
     "@google/genai": "^2.15.0",
-    "@neondatabase/serverless": "^1.0.1",
     "bcryptjs": "^3.0.3",
     "chart.js": "^4.5.1",
     "munkres-js": "^1.2.2"

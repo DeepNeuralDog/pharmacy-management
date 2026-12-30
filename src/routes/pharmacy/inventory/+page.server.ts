@@ -1,8 +1,6 @@
-import { neon } from '@neondatabase/serverless';
-import { DATABASE_URL } from '$lib/server/config';
+import { sql } from '$lib/server/d1';
 import type { PageServerLoad } from './$types';
 
-const sql = neon(DATABASE_URL || 'postgresql://placeholder:placeholder@invalid.invalid/database?sslmode=require');
 
 interface InventoryItem {
 	productId: number;
@@ -55,7 +53,7 @@ export const load: PageServerLoad = async ({ url }) => {
 			sb.quantity,
 			sb.expiry_date,
 			p.reorder_level,
-			(sb.expiry_date::DATE - CURRENT_DATE) as days_to_expiry
+			CAST(julianday(sb.expiry_date) - julianday(CURRENT_DATE) AS INTEGER) as days_to_expiry
 		FROM stock_batches sb
 		JOIN products p ON sb.product_id = p.id
 		WHERE sb.quantity > 0 
@@ -78,7 +76,7 @@ export const load: PageServerLoad = async ({ url }) => {
 			sb.quantity,
 			sb.expiry_date,
 			p.reorder_level,
-			(CURRENT_DATE - sb.expiry_date::DATE) as days_expired
+			CAST(julianday(CURRENT_DATE) - julianday(sb.expiry_date) AS INTEGER) as days_expired
 		FROM stock_batches sb
 		JOIN products p ON sb.product_id = p.id
 		WHERE sb.quantity > 0 

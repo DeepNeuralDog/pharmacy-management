@@ -34,10 +34,12 @@
 			}
 		]
 	},
-	"r2_buckets": [
+	"d1_databases": [
 		{
-			"binding": "PRESCRIPTION_BUCKET",
-			"bucket_name": "prescription-uploads"
+			"binding": "DB",
+			"database_name": "prescription-db",
+			"database_id": "4d8e0c43-e129-486a-9c64-37fb408846b6",
+			"migrations_dir": "migrations"
 		}
 	]
 }

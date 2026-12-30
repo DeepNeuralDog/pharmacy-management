@@ -12,7 +12,7 @@ declare global {
 		interface Platform {
 			env: {
 				PRESCRIPTION_QUEUE?: PrescriptionQueueProducer;
-				PRESCRIPTION_BUCKET?: any; // R2Bucket
+				DB?: any; // D1Database
 			};
 			context?: {
 				waitUntil(promise: Promise<any>): void;

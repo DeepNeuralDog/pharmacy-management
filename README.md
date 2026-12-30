@@ -13,52 +13,30 @@ AI-powered prescription extraction system using Google Gemini vision models. Upl
 ## Quick Start
 
 ### Prerequisites
-- Node.js 18+
-- PostgreSQL database (Neon recommended)
+- Node.js 22 or newer
 - Google Gemini API key
-- Cloudflare account (for deployment)
+- Cloudflare account for deployment and remote resources
 
 ### Local Development
 
-1. **Clone and install**
-   ```bash
-   git clone <repo-url>
-   cd prescription-reader
-   npm install
-   ```
+```bash
+npm ci
+cp .env.example .env
+npm run db:local
+npm run build
+npx wrangler pages dev .svelte-kit/cloudflare
+```
 
-2. **Set up environment**
-   ```bash
-   cp .env.example .env
-   ```
-   
-   Edit `.env`:
-   ```
-   DATABASE_URL=postgresql://user:password@host/database?sslmode=require
-   GEMINI_API_KEY=your-gemini-api-key
-   DESHICODE_KEY=deshicode-31
-   ```
-
-3. **Initialize database**
-   ```bash
-   npm run db:push
-   ```
-
-4. **Start development server**
-   ```bash
-   npm run dev
-   ```
-   
-   Open http://localhost:5173
+Set the Gemini key in the local environment file. Pages dev supplies local D1 and Queue bindings. For synchronous local extraction, set `PROCESSING_MODE=sync` in `.env`. Rebuild after source changes when using Pages dev. The Vite dev server alone does not provide the Cloudflare bindings.
 
 ## Architecture
 
 ### Tech Stack
 - **Frontend**: SvelteKit 2 + Svelte 5
 - **Backend**: SvelteKit server routes + Cloudflare Workers
-- **Database**: Neon PostgreSQL
+- **Database**: Cloudflare D1 (SQLite)
 - **AI**: Google Gemini API (vision models)
-- **Storage**: Cloudflare R2 (images)
+- **Storage**: Base64-encoded image chunks in Cloudflare D1
 - **Deployment**: Cloudflare Pages
 
 ### Project Structure
@@ -107,44 +85,47 @@ src/
 - **Weight Sliders**: Adjust importance of each field (auto-normalizes to 100%)
 - **Model Rankings**: Best model per field
 
-## Deployment
+## Cloudflare deployment
 
-### Cloudflare Pages (Synchronous)
-```bash
-npm run deploy
-```
+The production app runs on Cloudflare Pages. A separate Worker consumes the prescription queue. The medicine index is bundled with the application. D1 stores application records and base64-encoded chunks of uploaded prescriptions and benchmark images.
 
-### Cloudflare with Queue Processing (Production)
+### One-time setup
+
+Use Wrangler from the project after installing dependencies.
+
 ```bash
-# Create queues
+npx wrangler login
+npx wrangler d1 create prescription-db
 npx wrangler queues create prescription-generation
 npx wrangler queues create prescription-generation-dlq
-
-# Deploy main app
-npm run deploy
-
-# Configure processor secrets
-npx wrangler secret put DATABASE_URL --config wrangler.processor.jsonc
-npx wrangler secret put GEMINI_API_KEY --config wrangler.processor.jsonc
-
-# Deploy processor
-npm run deploy:processor
+npx wrangler pages project create prescription-reader --production-branch main
 ```
 
-Set `PROCESSING_MODE=queue` in Cloudflare Pages environment variables.
+The `prescription-db` D1 database, both queues and the `prescription-reader` Pages project have already been created for this workspace. Both initial and image-chunk migrations have been applied remotely. R2 is not required.
 
-## Configuration
+Prescription photos are resized in the browser to a maximum 2400-pixel edge and encoded as JPEG. Quality and dimensions are reduced as needed to keep the JPEG at or below 1,350,000 bytes. Each compressed image fits in one base64 D1 row. PDFs up to 10 MiB are stored in smaller base64 chunks without modification. Base64 adds roughly one third to the file size, and image storage counts toward the D1 database quota. Keep the original photo if fine handwriting needs a higher-resolution review.
 
-### Environment Variables
+Copy the D1 database ID returned by Wrangler into the `DB` binding in both `wrangler.jsonc` and `wrangler.processor.jsonc`. Both configurations must point to the same database. Adjust names in both files if using existing resources.
 
-| Variable | Required | Default | Description |
-|----------|----------|---------|-------------|
-| `DATABASE_URL` | Yes | - | PostgreSQL connection string |
-| `GEMINI_API_KEY` | Yes | - | Google Gemini API key |
-| `DESHICODE_KEY` | No | `deshicode-31` | Authentication key |
-| `PROCESSING_MODE` | No | `sync` | `queue` for async processing |
-| `BENCHMARK_IMAGE_MAX_WIDTH` | No | `1024` | Max image width |
-| `BENCHMARK_IMAGE_MAX_HEIGHT` | No | `1024` | Max image height |
+Configure `GEMINI_API_KEY` for the Pages project and the processor Worker. The processor can be deployed with `npm run deploy:processor` before setting its runtime value. Configure any application environment settings used by the existing deployment. Never commit environment files containing credentials.
+
+Apply the database migrations and deploy.
+
+```bash
+npm run db:migrate
+npm run deploy:processor
+npm run deploy
+```
+
+### GitHub Actions
+
+The workflow in `.github/workflows/cloudflare-pages.yml` checks pull requests and pushes. Pushes to `main` apply pending D1 migrations, deploy the processor, and deploy Pages after validation passes. It expects GitHub Actions secrets named `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`. Set these in the repository’s Actions secrets before the first deployment.
+
+The workflow refuses to deploy while the D1 ID is a placeholder or an R2 binding is present. Runtime Gemini settings live in Cloudflare and are independent of the GitHub deployment secrets.
+
+### Database changes and existing data
+
+Add numbered SQL migrations in `migrations/`. Run `npm run db:local` to apply them locally and `npm run db:migrate` for the configured remote database. The initial migration creates a new D1 database schema. It does not transfer existing Neon records or files. Existing production data must be exported, converted and imported separately before switching traffic.
 
 ### Available Models
 - `gemini-3.6-flash` (default, driving model)
@@ -223,22 +204,18 @@ Response: [{"strength":"500mg"}, {"strength":"650mg"}, ...]
 npm run dev      # Start dev server
 npm run build    # Production build
 npm run check    # Type checking
-npm run db:push  # Apply schema changes
+npm run db:local  # Apply local D1 migrations
 ```
 
 ### Database Changes
-Edit `db/schema.sql` using idempotent patterns:
-```sql
-CREATE TABLE IF NOT EXISTS ...
-ALTER TABLE ... ADD COLUMN IF NOT EXISTS ...
-```
+Add a numbered SQLite migration in `migrations/` and test it locally before applying it remotely.
 
-Apply with `npm run db:push`.
+Apply D1 migrations with `npm run db:migrate`.
 
 ### Adding a New Model
 1. Add to `MODELS` in `src/lib/server/config.ts`
-2. Add pricing in `db/schema.sql`
-3. Run `npm run db:push`
+2. Add pricing in a new D1 migration
+3. Run `npm run db:local` to test the migration
 
 ## Known Issues & Solutions
 

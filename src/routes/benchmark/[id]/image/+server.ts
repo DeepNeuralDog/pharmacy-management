@@ -3,7 +3,7 @@ import type { RequestHandler } from './$types';
 import { getBenchmarkImageSource } from '$lib/server/benchmarkDb';
 
 /**
- * Serve benchmark image from R2 storage
+ * Serve benchmark image from D1 storage
  * GET /benchmark/[id]/image - full image
  * GET /benchmark/[id]/image?thumb=1 - thumbnail
  */

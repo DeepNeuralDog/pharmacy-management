@@ -92,10 +92,9 @@ export const actions: Actions = {
 			return fail(400, { error: 'Invalid benchmark ID' });
 		}
 
-		const bucket = platform?.env?.PRESCRIPTION_BUCKET;
 		
 		try {
-			await deleteBenchmark(id, bucket);
+			await deleteBenchmark(id);
 		} catch (err) {
 			console.error('[Benchmark] Delete error:', err);
 			return fail(500, {

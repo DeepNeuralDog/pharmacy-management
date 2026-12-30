@@ -1,3 +1,4 @@
+import type { D1Database } from '@cloudflare/workers-types';
 import { extractPrescription, type AiProviderEnv } from '../src/lib/server/ai';
 import {
 	claimProcessingJob,
@@ -11,10 +12,9 @@ import {
 } from './processor-db';
 
 type ProcessorEnv = AiProviderEnv & {
-	DATABASE_URL: string;
+	DB: D1Database;
 	DLQ: { send: (message: any) => Promise<void> };
 	PRESCRIPTION_QUEUE: { send: (message: any) => Promise<void> };
-	PRESCRIPTION_BUCKET: any;
 };
 
 type QueueMessage<T> = {
@@ -47,18 +47,18 @@ function parseJob(value: unknown): ProcessingJob | null {
 }
 
 async function processJob(job: ProcessingJob, env: ProcessorEnv) {
-	const state = await getProcessingState(env.DATABASE_URL, job);
+	const state = await getProcessingState(env.DB, job);
 	if (!state || state.status === 'completed') return 'ack' as const;
 	if (state.status === 'processing' && Date.now() - Date.parse(state.updatedAt) < PROCESSING_LEASE_MS) {
 		return 'retry' as const;
 	}
 
-	if (!(await claimProcessingJob(env.DATABASE_URL, job))) {
+	if (!(await claimProcessingJob(env.DB, job))) {
 		return 'retry' as const;
 	}
 
 	try {
-		const source = await getProcessingSource(env.DATABASE_URL, job, env.PRESCRIPTION_BUCKET);
+		const source = await getProcessingSource(env.DB, job);
 		if (!source) throw new Error('The prescription source could not be loaded.');
 
 		const result = await extractPrescription({
@@ -69,11 +69,11 @@ async function processJob(job: ProcessingJob, env: ProcessorEnv) {
 		});
 
 		if (result.status === 'queued') {
-			await markProcessingFailed(env.DATABASE_URL, job, result.reason);
+			await markProcessingFailed(env.DB, job, result.reason);
 			return 'ack' as const;
 		}
 
-		await markProcessingCompleted(env.DATABASE_URL, job, result.data, result.usage);
+		await markProcessingCompleted(env.DB, job, result.data, result.usage);
 		return 'ack' as const;
 	} catch (error) {
 		throw error;
@@ -93,7 +93,7 @@ async function retryOrFail(
 	if (message.attempts >= MAX_DELIVERY_ATTEMPTS) {
 		try {
 			await markProcessingFailed(
-				env.DATABASE_URL,
+				env.DB,
 				job,
 				`Extraction failed after ${MAX_DELIVERY_ATTEMPTS} attempts. ${reason}`
 			);
@@ -107,7 +107,7 @@ async function retryOrFail(
 	}
 
 	try {
-		await markProcessingQueued(env.DATABASE_URL, job, reason);
+		await markProcessingQueued(env.DB, job, reason);
 	} catch (databaseError) {
 		console.error('Could not record queued retry state:', databaseError);
 	}
@@ -122,7 +122,7 @@ async function processDeadLetterMessage(
 ) {
 	try {
 		await markProcessingFailed(
-			env.DATABASE_URL,
+			env.DB,
 			job,
 			'Extraction failed after all queue retry attempts. Please regenerate to try again.'
 		);
@@ -135,7 +135,7 @@ async function processDeadLetterMessage(
 
 export default {
 	async scheduled(event: { cron: string, scheduledTime: number }, env: ProcessorEnv): Promise<void> {
-		const stuckJobs = await getStuckProcessingJobs(env.DATABASE_URL);
+		const stuckJobs = await getStuckProcessingJobs(env.DB);
 		for (const job of stuckJobs) {
 			console.error(`Retrying stuck job ${job.prescriptionId}/${job.versionId} via main queue.`);
 			await env.PRESCRIPTION_QUEUE.send(job);

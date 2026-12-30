@@ -1,15 +1,14 @@
 import type { Handle } from '@sveltejs/kit';
-import { neon } from '@neondatabase/serverless';
-import { AUTH_COOKIE, AUTH_KEY, DATABASE_URL } from '$lib/server/config';
+import { sql } from '$lib/server/d1';
+import { AUTH_COOKIE, AUTH_KEY } from '$lib/server/config';
 import { initMedicines, isMedicinesInitialized } from '$lib/server/medicines';
 import { validateSession, type User } from '$lib/server/auth';
 
-const sql = neon(DATABASE_URL || 'postgresql://placeholder:placeholder@invalid.invalid/database?sslmode=require');
 
 export const handle: Handle = async ({ event, resolve }) => {
-	// Initialize medicines from R2 on first request (cached for worker lifetime)
-	if (!isMedicinesInitialized() && event.platform?.env?.PRESCRIPTION_BUCKET) {
-		await initMedicines(event.platform.env.PRESCRIPTION_BUCKET);
+	// Initialize medicines from the bundled index on first request (cached for worker lifetime)
+	if (!isMedicinesInitialized()) {
+		await initMedicines();
 	}
 
 	// Check legacy key auth (for existing prescription features)

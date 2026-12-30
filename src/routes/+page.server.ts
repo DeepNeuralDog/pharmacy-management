@@ -1,4 +1,5 @@
 import { fail } from '@sveltejs/kit';
+import { MAX_COMPRESSED_IMAGE_BYTES, MAX_UPLOAD_BYTES } from '$lib/upload-limits';
 import { dev } from '$app/environment';
 import type { Actions, PageServerLoad } from './$types';
 import {
@@ -20,7 +21,7 @@ import {
 } from '$lib/server/db';
 import { dispatchProcessing, shouldQueueProcessing } from '$lib/server/dispatch';
 
-const MAX_FILE_SIZE = 10 * 1024 * 1024;
+const MAX_FILE_SIZE = MAX_UPLOAD_BYTES;
 const ACCEPTED_TYPES = new Set(['application/pdf', 'image/jpeg', 'image/png', 'image/webp']);
 
 export const load: PageServerLoad = ({ locals }) => ({
@@ -76,6 +77,10 @@ export const actions: Actions = {
 
 		if (file.size > MAX_FILE_SIZE) {
 			return fail(400, { type: 'error', message: 'Files must be smaller than 10 MB.' });
+		}
+
+		if (file.type.startsWith('image/') && file.size > MAX_COMPRESSED_IMAGE_BYTES) {
+			return fail(400, { type: 'error', message: 'Image exceeds the D1 storage limit. Enable browser image compression or upload a smaller JPEG.' });
 		}
 
 		try {
@@ -190,6 +195,7 @@ export const actions: Actions = {
 				versionId,
 				correctedData: extractedData,
 				imageData: source.fileData,
+				platform,
 				imageMimeType: source.upload.mimeType,
 				editorKey
 			});

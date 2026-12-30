@@ -1,5 +1,4 @@
 import Fuse, { type IFuseOptions } from 'fuse.js';
-import type { R2Bucket } from '@cloudflare/workers-types';
 
 export type Medicine = {
 	brand_name: string;
@@ -33,24 +32,17 @@ const fuseOptions: IFuseOptions<Medicine> = {
 };
 
 /**
- * Initialize medicines data from R2 bucket.
+ * Initialize medicines data from the bundled index.
  * Call this once at server startup to avoid cold starts on requests.
  */
-export async function initMedicines(bucket: R2Bucket): Promise<void> {
+export async function initMedicines(): Promise<void> {
 	if (isInitialized) return;
 
 	const startTime = Date.now();
-	console.log('[Medicines] Initializing from R2...');
+	console.log('[Medicines] Initializing bundled index...');
 
 	try {
-		const object = await bucket.get('medicines.json');
-		if (!object) {
-			console.warn('[Medicines] medicines.json not found in R2 bucket - autocomplete disabled');
-			isInitialized = true;
-			return;
-		}
-
-		const text = await object.text();
+		const { default: text } = await import('../../../db/medicines.json?raw');
 		medicinesData = JSON.parse(text) as Medicine[];
 
 		// Build Fuse.js index
@@ -72,7 +64,7 @@ export async function initMedicines(bucket: R2Bucket): Promise<void> {
 		const elapsed = Date.now() - startTime;
 		console.log(`[Medicines] Initialized ${medicinesData.length} medicines in ${elapsed}ms`);
 	} catch (error) {
-		console.error('[Medicines] Failed to initialize from R2:', error);
+		console.error('[Medicines] Failed to initialize bundled index:', error);
 		isInitialized = true; // Mark as initialized to avoid retrying on every request
 	}
 }
